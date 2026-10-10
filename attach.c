@@ -261,7 +261,7 @@ ret:
         printf("\nsig code=%d,status=%d\n", fdsi.ssi_code, fdsi.ssi_status);
     } else {
         //printf(ESC"[?1004l"ESC"[?2004l"ESC"[?1049l"ESC"c\n");
-        printf("Detached\n"ESC"[?1004l"ESC"[?2004l"ESC"[?1047l"ESC"[?1003l"ESC"[0J\n");
+        printf("Detached\n"ESC"[?1004l"ESC"[?2004l"ESC"[?1047l"ESC"[?1003l"ESC"[?25h"ESC"[0J\n");
     }
     return fdsi.ssi_status;
 }

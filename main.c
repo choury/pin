@@ -263,6 +263,9 @@ int main(int argc, char *argv[]) {
                     if(fdsi->ssi_pid != pid){
                         continue;
                     }
+                    if(fdsi->ssi_code != CLD_EXITED && fdsi->ssi_code != CLD_KILLED && fdsi->ssi_code != CLD_DUMPED){
+                        continue;
+                    }
                     if(client_fd >= 0) {
                         msg->type = MSG_TYPE_EXIT;
                         msg->len = sizeof(struct signalfd_siginfo);
