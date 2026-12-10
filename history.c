@@ -5,6 +5,9 @@
 #include <assert.h>
 #include <sys/types.h>
 
+#include "history.h"
+#include "kbd.h"
+
 //环形缓冲区
 struct cbuffer {
     char* buffer;
@@ -91,14 +94,11 @@ void cbuffer_free(struct cbuffer* cb) {
 
 struct cbuffer main_buffer;
 struct cbuffer alter_buffer;
-
-void init_history() {
-    cbuffer_init(&main_buffer, 1024 * 1024);
-    cbuffer_init(&alter_buffer, 1024 * 1024);
-}
-
+static struct kbd_state server_kbd;
 
 int alter_screen = 0;
+static char alt_enter_seq[16] = "\033[?1049h";
+static size_t alt_enter_seq_len = 8;
 
 int mode = 0;
 #define MODE_NORMAL   0
@@ -111,163 +111,201 @@ int mode = 0;
 #define MODE_ZMODEM_3 13
 #define MODE_ZMODEM   14
 
-char csi_buffer[32];
+char csi_buffer[64];
 size_t csi_len = 0;
 
+static struct cbuffer* cur_history_buf(void) {
+    return alter_screen ? &alter_buffer : &main_buffer;
+}
+
+void init_history(void) {
+    cbuffer_init(&main_buffer, 1024 * 1024);
+    cbuffer_init(&alter_buffer, 1024 * 1024);
+    kbd_state_init(&server_kbd);
+    alter_screen = 0;
+    mode = MODE_NORMAL;
+    csi_len = 0;
+    memcpy(alt_enter_seq, "\033[?1049h", 8);
+    alt_enter_seq_len = 8;
+}
+
+static int is_alt_enter(const char* s, size_t len) {
+    return (len == 8 && (memcmp(s, "\033[?1049h", 8) == 0 || memcmp(s, "\033[?1047h", 8) == 0)) ||
+           (len == 6 && memcmp(s, "\033[?47h", 6) == 0);
+}
+
+static int is_alt_leave(const char* s, size_t len) {
+    return (len == 8 && (memcmp(s, "\033[?1049l", 8) == 0 || memcmp(s, "\033[?1047l", 8) == 0)) ||
+           (len == 6 && memcmp(s, "\033[?47l", 6) == 0);
+}
+
 void add_history(const char* data, size_t len) {
-    //parse ansi escape code then add to cbuffer
-    for(size_t i = 0; i < len ; i ++) {
-        switch(mode & 0x00ff) {
+    for (size_t i = 0; i < len; i++) {
+        unsigned char ch = (unsigned char)data[i];
+        switch (mode & 0x00ff) {
         case MODE_NORMAL:
-            if(data[i] == '\033') {
+            if (ch == '\033') {
                 mode = MODE_ESC;
-            } else if(data[i] == 0x18) {
+            } else if (ch == 0x18) {
                 mode = MODE_ZMODEM_1;
             } else {
-                cbuffer_push(alter_screen?&alter_buffer:&main_buffer, data[i]);
+                cbuffer_push(cur_history_buf(), data[i]);
             }
             break;
         case MODE_ESC:
-            if(data[i] == '[') {
+            if (ch == '[') {
                 mode = MODE_CSI;
                 csi_buffer[0] = '\033';
                 csi_buffer[1] = '[';
                 csi_len = 2;
-            } else if(data[i] == ']') {
+            } else if (ch == ']') {
                 mode = MODE_OSC;
                 csi_buffer[0] = '\033';
                 csi_buffer[1] = ']';
                 csi_len = 2;
+            } else if (ch == '\033') {
+                cbuffer_push(cur_history_buf(), '\033');
             } else {
+                kbd_state_handle_esc(&server_kbd, data[i]);
+                if (ch == 'c') {
+                    alter_screen = 0;
+                    alter_buffer.len = 0;
+                    alter_buffer.start = 0;
+                }
                 mode = MODE_NORMAL;
-                cbuffer_push(alter_screen?&alter_buffer:&main_buffer, '\033');
-                cbuffer_push(alter_screen?&alter_buffer:&main_buffer, data[i]);
+                cbuffer_push(cur_history_buf(), '\033');
+                cbuffer_push(cur_history_buf(), data[i]);
             }
             break;
         case MODE_CSI:
             assert(csi_len >= 2);
-            csi_buffer[csi_len++] = data[i];
-            if(csi_len >= sizeof(csi_buffer)) {
-                mode = MODE_NORMAL;
-                cbuffer_write(alter_screen?&alter_buffer:&main_buffer, csi_buffer, csi_len);
+            if (ch == '\033') {
+                cbuffer_write(cur_history_buf(), csi_buffer, (int)csi_len);
                 csi_len = 0;
+                mode = MODE_ESC;
                 break;
             }
-            if(data[i] >= 0x40 && data[i] <= 0x7e) {
-                printf("finish csi mode: [%.*s]\n", (int)csi_len-2, csi_buffer+2);
+            csi_buffer[csi_len++] = data[i];
+            if (ch >= 0x40 && ch <= 0x7e) {
                 mode = MODE_NORMAL;
-                int enter_alt_screen = 0;
-                if(memcmp(csi_buffer, "\033[?1049h", csi_len) == 0 || memcmp(csi_buffer, "\033[?47h", csi_len) == 0) {
-                    enter_alt_screen = 1;
-                    printf("enter alter screen\n");
-                }else if(memcmp(csi_buffer, "\033[?1049l", csi_len) == 0 || memcmp(csi_buffer, "\033[?47l", csi_len) == 0) {
+                int kbd_ret = kbd_state_handle_csi(&server_kbd, csi_buffer, csi_len);
+                if (kbd_ret != 0) {
+                    // Keyboard protocol set/query tracked in server_kbd; omit from history
+                    csi_len = 0;
+                } else if (is_alt_enter(csi_buffer, csi_len)) {
+                    if (!alter_screen) {
+                        memcpy(alt_enter_seq, csi_buffer, csi_len);
+                        alt_enter_seq_len = csi_len;
+                    }
+                    alter_screen = 1;
+                    csi_len = 0;
+                } else if (is_alt_leave(csi_buffer, csi_len)) {
                     alter_screen = 0;
-                    //clear alter screen
                     alter_buffer.len = 0;
                     alter_buffer.start = 0;
-                    printf("leave alter screen\n");
-                }else if(data[i] == 'c' ||
-                  (data[i] == 'q' && memcmp(csi_buffer, "\033[>", 3) == 0) ||
-                   memcmp(csi_buffer, "\033[6n", csi_len) == 0 ||
-                   memcmp(csi_buffer, "\033[5n", csi_len) == 0) 
-                {
-                    //filter report sequence
                     csi_len = 0;
-                    printf("filter report sequence\n");
-                } else if(memcmp(csi_buffer, "\033[3J", csi_len) == 0) {
-                    //clear screen
-                    if(alter_screen) {
-                        alter_buffer.len = 0;
-                        alter_buffer.start = 0;
-                    } else {
-                        main_buffer.len = 0;
-                        main_buffer.start = 0;
-                    }
-                    printf("clear screen\n");
+                } else if (ch == 'c' ||
+                           (ch == 'q' && csi_len >= 4 && memcmp(csi_buffer, "\033[>", 3) == 0) ||
+                           (csi_len == 4 && memcmp(csi_buffer, "\033[6n", 4) == 0) ||
+                           (csi_len == 4 && memcmp(csi_buffer, "\033[5n", 4) == 0)) {
+                    csi_len = 0;
+                } else if (csi_len == 4 && memcmp(csi_buffer, "\033[3J", 4) == 0) {
+                    struct cbuffer* cb = cur_history_buf();
+                    cb->len = 0;
+                    cb->start = 0;
                 }
-                cbuffer_write(alter_screen?&alter_buffer:&main_buffer, csi_buffer, csi_len);
-                if(enter_alt_screen) {
-                    alter_screen = 1;
-                }
+                cbuffer_write(cur_history_buf(), csi_buffer, (int)csi_len);
                 csi_len = 0;
+            } else if (csi_len >= sizeof(csi_buffer)) {
+                cbuffer_write(cur_history_buf(), csi_buffer, (int)csi_len);
+                csi_len = 0;
+                mode = MODE_NORMAL;
             }
             break;
         case MODE_OSC:
             assert(csi_len >= 2);
             csi_buffer[csi_len++] = data[i];
-            if(csi_len >= sizeof(csi_buffer)) {
-                mode = MODE_NORMAL;
-                cbuffer_write(alter_screen?&alter_buffer:&main_buffer, csi_buffer, csi_len);
-                csi_len = 0;
-                break;
-            }
-            // Terminator can be BEL (7) or ST (ESC \)
-            if(csi_len >= 6 && (data[i] == '\007' || (data[i] == '\\' && csi_buffer[csi_len-2] == '\033'))) {
-                if(data[i] == '\007') {
-                    printf("finish osc mode: [%.*s\\a]\n", (int)csi_len-3, csi_buffer+2);
-                    if (csi_buffer[csi_len - 2] == '?') {
-                        csi_len = 0;
-                        printf("filter report sequence\n");
-                    }
-                }else{
-                    printf("finish osc mode: [%.*sESC\\]\n", (int)csi_len-4, csi_buffer+2);
-                    if (csi_buffer[csi_len - 3] == '?') {
-                        csi_len = 0;
-                        printf("filter report sequence\n");
-                    }
+            if ((ch == '\007' && csi_len >= 3) ||
+                (ch == '\\' && csi_len >= 4 && csi_buffer[csi_len - 2] == '\033')) {
+                if ((ch == '\007' && csi_len >= 4 && csi_buffer[csi_len - 2] == '?') ||
+                    (ch == '\\' && csi_len >= 5 && csi_buffer[csi_len - 3] == '?')) {
+                    csi_len = 0;
                 }
-
-                cbuffer_write(alter_screen?&alter_buffer:&main_buffer, csi_buffer, csi_len);
+                cbuffer_write(cur_history_buf(), csi_buffer, (int)csi_len);
                 mode = MODE_NORMAL;
                 csi_len = 0;
+            } else if (csi_len >= sizeof(csi_buffer)) {
+                cbuffer_write(cur_history_buf(), csi_buffer, (int)csi_len);
+                csi_len = 0;
+                mode = MODE_NORMAL;
             }
             break;
         case MODE_ZMODEM_1:
-            if (data[i] == 'B') {
+            if (ch == 'B') {
                 mode = MODE_ZMODEM_2;
             } else {
                 mode = MODE_NORMAL;
-                cbuffer_write(alter_screen?&alter_buffer:&main_buffer, "\x18""B", 2);
+                cbuffer_push(cur_history_buf(), '\x18');
+                i--;
             }
             break;
         case MODE_ZMODEM_2:
-            if (data[i] == '0') {
+            if (ch == '0') {
                 mode = MODE_ZMODEM_3;
             } else {
                 mode = MODE_NORMAL;
-                cbuffer_write(alter_screen?&alter_buffer:&main_buffer, "\x18""B0", 3);
+                cbuffer_write(cur_history_buf(), "\x18""B", 2);
+                i--;
             }
             break;
         case MODE_ZMODEM_3:
-            if (data[i] == '0' || data[i] == '1') {
+            if (ch == '0' || ch == '1') {
                 mode = MODE_ZMODEM;
-                printf("enter zmodem mode\n");
             } else {
                 mode = MODE_NORMAL;
-                cbuffer_write(alter_screen?&alter_buffer:&main_buffer, "\x18""B0", 3);
-                cbuffer_push(alter_screen?&alter_buffer:&main_buffer, data[i]);
+                cbuffer_write(cur_history_buf(), "\x18""B0", 3);
+                i--;
             }
             break;
         case MODE_ZMODEM:
-            if(data[i] == '\033') {
+            if (ch == '\033') {
                 mode = MODE_ESC;
-                printf("leave zmodem mode\n");
             }
             break;
         }
     }
 }
 
-size_t history_len() {
-    if(alter_screen) {
-        return main_buffer.len + alter_buffer.len;
+static void replay_cbuffer(struct cbuffer* cb, history_emit_fn emit, void* ctx) {
+    char chunk[4096];
+    size_t off = 0;
+    while (off < cb->len) {
+        int n = cbuffer_read(cb, chunk, (off_t)off, sizeof(chunk));
+        if (n <= 0) break;
+        emit(chunk, (size_t)n, ctx);
+        off += (size_t)n;
     }
-    return main_buffer.len;
 }
 
-size_t history_read(char* data, off_t off, size_t len) {
-    if(alter_screen && off >= main_buffer.len) {
-        return cbuffer_read(&alter_buffer, data, off - main_buffer.len, len);
+size_t history_replay(history_emit_fn emit, void* ctx) {
+    char kbd_buf[128];
+    size_t total = main_buffer.len;
+
+    replay_cbuffer(&main_buffer, emit, ctx);
+
+    size_t n = kbd_format_restore_kitty(&server_kbd, 0, kbd_buf, sizeof(kbd_buf));
+    if (n > 0) emit(kbd_buf, n, ctx);
+
+    if (alter_screen) {
+        emit(alt_enter_seq, alt_enter_seq_len, ctx);
+        replay_cbuffer(&alter_buffer, emit, ctx);
+        total += alter_buffer.len;
+        n = kbd_format_restore_kitty(&server_kbd, 1, kbd_buf, sizeof(kbd_buf));
+        if (n > 0) emit(kbd_buf, n, ctx);
     }
-    return cbuffer_read(&main_buffer, data, off, len);
+
+    n = kbd_format_restore_mok(&server_kbd, kbd_buf, sizeof(kbd_buf));
+    if (n > 0) emit(kbd_buf, n, ctx);
+
+    return total;
 }

@@ -38,26 +38,27 @@ void close_extra_fds(void) {
 }
 
 
-int server_send_history(int client_fd) {
-    // send accept message
-    struct message msg;
-    msg.type = MSG_TYPE_ACCEPT;
-    msg.len = 0;
-    write(client_fd, &msg, sizeof(msg));
-
-    // send history
-    int history = history_len();
-    int history_left = history;
+static void server_emit_data(const char* data, size_t len, void* ctx) {
+    int client_fd = *(int*)ctx;
     char buff[MAX_MSG_SIZE];
     struct message* hmsg = (struct message*)buff;
-    while (history_left > 0) {
-        int len = history_read(hmsg->data, history - history_left, MAX_DATA_SIZE);
+    size_t sent = 0;
+    while (sent < len) {
+        size_t chunk = MIN(len - sent, MAX_DATA_SIZE);
         hmsg->type = MSG_TYPE_DATA;
-        hmsg->len = len;
-        write(client_fd, buff, sizeof(struct message) + len);
-        history_left -= len;
+        hmsg->len = (int)chunk;
+        memcpy(hmsg->data, data + sent, chunk);
+        write(client_fd, buff, sizeof(struct message) + chunk);
+        sent += chunk;
     }
-    printf("sent history, size: %d\n", history);
+}
+
+int server_send_history(int client_fd) {
+    struct message msg = { .type = MSG_TYPE_ACCEPT, .len = 0 };
+    write(client_fd, &msg, sizeof(msg));
+
+    size_t total = history_replay(server_emit_data, &client_fd);
+    printf("sent history, size: %zu\n", total);
     return 0;
 }
 

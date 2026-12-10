@@ -10,10 +10,12 @@
 #include <sys/epoll.h>
 #include <signal.h>
 #include <sys/signalfd.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <stddef.h>
 
 #include "pin.h"
+#include "kbd.h"
 
 
 static void resize(const struct termios* old_termios_p){
@@ -70,6 +72,15 @@ static int set_console(const struct termios* org_ops){
 }
 
 
+
+static void emit_kbd_reset(const struct kbd_state* kbd, int is_detach) {
+    char reset[256];
+    size_t len = kbd_format_reset(kbd, is_detach, reset, sizeof(reset));
+    if (len > 0) {
+        fwrite(reset, 1, len, stdout);
+        fflush(stdout);
+    }
+}
 
 int attach(const char* path) {
     // connect to the unix domain socket
@@ -165,11 +176,16 @@ int attach(const char* path) {
     //logfd = open("log", O_CREAT | O_WRONLY | O_TRUNC, 0644);
 
     struct signalfd_siginfo fdsi = {0};
+    struct kbd_state kbd;
+    kbd_state_init(&kbd);
     set_console(&org_ops);
     while (1) {
         struct epoll_event events[10];
         int n = epoll_wait(efd, events, 10, -1);
         if (n == -1) {
+            if (errno == EINTR) {
+                continue;
+            }
             perror("epoll_wait");
             break;
         }
@@ -179,9 +195,8 @@ int attach(const char* path) {
             }
             int fd = events[i].data.fd;
             if(fd == STDIN_FILENO) {
-                char buf[MAX_MSG_SIZE];
-                struct message* msg = (struct message*)buf;
-                int n = read(fd, msg->data, MAX_DATA_SIZE);
+                char raw[MAX_DATA_SIZE];
+                int n = read(fd, raw, sizeof(raw));
                 if (n == -1) {
                     perror("read from stdin");
                     continue;
@@ -189,14 +204,18 @@ int attach(const char* path) {
                 if (n == 0) {
                     goto ret;
                 }
-                //check if input is ctrl+\ then exit
-                if(n == 1 && msg->data[0] == 0x1c){
+                char buf[MAX_MSG_SIZE];
+                struct message* msg = (struct message*)buf;
+                size_t fwd_len = 0;
+                int detached = kbd_scan_detach(&kbd, raw, (size_t)n, msg->data, &fwd_len);
+                if (fwd_len > 0) {
+                    msg->type = MSG_TYPE_DATA;
+                    msg->len = (int)fwd_len;
+                    write(cfd, buf, sizeof(struct message) + fwd_len);
+                }
+                if (detached) {
                     goto ret;
                 }
-
-                msg->type = MSG_TYPE_DATA;
-                msg->len = n;
-                write(cfd, buf, sizeof(struct message) + n);
             }
             if(fd == cfd){
                 char buf[MAX_MSG_SIZE];
@@ -208,16 +227,24 @@ int attach(const char* path) {
                 if (n == 0) {
                     goto ret;
                 }
+                if ((size_t)n < sizeof(struct message)) {
+                    continue;
+                }
                 struct message* msg = (struct message*)buf;
                 if (msg->type == MSG_TYPE_DATA) {
-                    write(STDOUT_FILENO, msg->data, msg->len);
-                    //save to logfile for debug
-                    if(logfd > 0){
-                        write(logfd, msg->data, msg->len);
+                    if (msg->len > 0 && sizeof(struct message) + (size_t)msg->len <= (size_t)n) {
+                        kbd_state_feed(&kbd, msg->data, (size_t)msg->len);
+                        write(STDOUT_FILENO, msg->data, msg->len);
+                        //save to logfile for debug
+                        if(logfd > 0){
+                            write(logfd, msg->data, msg->len);
+                        }
                     }
                 }
                 if (msg->type == MSG_TYPE_EXIT) {
-                    memcpy(&fdsi, msg->data, sizeof(struct signalfd_siginfo));
+                    if ((size_t)n >= sizeof(struct message) + sizeof(struct signalfd_siginfo)) {
+                        memcpy(&fdsi, msg->data, sizeof(struct signalfd_siginfo));
+                    }
                     goto ret;
                 }
                 if (msg->type == MSG_TYPE_ERROR) {
@@ -254,14 +281,21 @@ ret:
     close(logfd);
 
     if (fdsi.ssi_code == CLD_EXITED) {
+        emit_kbd_reset(&kbd, 0);
         printf("\nexited, code=%d\n", fdsi.ssi_status);
     } else if (fdsi.ssi_code == CLD_KILLED) {
+        emit_kbd_reset(&kbd, 0);
         printf("\nkilled by signal %d\n", fdsi.ssi_status);
+    } else if (fdsi.ssi_code == CLD_DUMPED) {
+        emit_kbd_reset(&kbd, 0);
+        printf("\nkilled by signal %d (core dumped)\n", fdsi.ssi_status);
     } else if(fdsi.ssi_pid) {
+        emit_kbd_reset(&kbd, 0);
         printf("\nsig code=%d,status=%d\n", fdsi.ssi_code, fdsi.ssi_status);
     } else {
-        //printf(ESC"[?1004l"ESC"[?2004l"ESC"[?1049l"ESC"c\n");
-        printf("Detached\n"ESC"[?1004l"ESC"[?2004l"ESC"[?1047l"ESC"[?1003l"ESC"[?25h"ESC"[0J\n");
+        emit_kbd_reset(&kbd, 1);
+        printf("Detached\n");
+        fflush(stdout);
     }
     return fdsi.ssi_status;
 }

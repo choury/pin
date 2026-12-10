@@ -1,7 +1,9 @@
-#include <stddef.h>
-#include <sys/types.h>
+#pragma once
 
-void init_history();
+#include <stddef.h>
+
+typedef void (*history_emit_fn)(const char* data, size_t len, void* ctx);
+
+void init_history(void);
 void add_history(const char* data, size_t len);
-size_t history_len();
-size_t history_read(char* data, off_t off, size_t len);
+size_t history_replay(history_emit_fn emit, void* ctx);

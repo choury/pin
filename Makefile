@@ -1,6 +1,6 @@
 CFLAGS ?= -std=c99
 
-pin: main.o attach.o history.o server.o
+pin: main.o attach.o history.o server.o kbd.o
 	$(CC) $(CFLAGS) $^ -lutil -o $@
 
 %.o: %.c *.h
