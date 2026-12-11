@@ -169,6 +169,11 @@ int main(int argc, char *argv[]) {
     flags |= FD_CLOEXEC;
     fcntl(pty_master, F_SETFD, flags);
 
+    int fl = fcntl(pty_master, F_GETFL);
+    if (fl != -1) {
+        fcntl(pty_master, F_SETFL, fl | O_NONBLOCK);
+    }
+
     flags = fcntl(pty_slave, F_GETFD);
     flags |= FD_CLOEXEC;
     fcntl(pty_slave, F_SETFD, flags);
@@ -220,8 +225,28 @@ int main(int argc, char *argv[]) {
     }
 
     int client_fd = -1;
+    uint32_t pty_events = EPOLLIN | EPOLLRDHUP;
+    uint32_t client_events = 0;
     // copy date between stdin/stdout and childern's tty
     while(1){
+        uint32_t want_pty_events = (EPOLLIN | EPOLLRDHUP) | (server_has_pty_pending() ? EPOLLOUT : 0);
+        if (want_pty_events != pty_events) {
+            ev.events = want_pty_events;
+            ev.data.fd = pty_master;
+            if (epoll_ctl(efd, EPOLL_CTL_MOD, pty_master, &ev) == 0) {
+                pty_events = want_pty_events;
+            }
+        }
+        if (client_fd >= 0) {
+            uint32_t want_client_events = EPOLLRDHUP | (server_pty_queue_full() ? 0 : EPOLLIN);
+            if (want_client_events != client_events) {
+                ev.events = want_client_events;
+                ev.data.fd = client_fd;
+                if (epoll_ctl(efd, EPOLL_CTL_MOD, client_fd, &ev) == 0) {
+                    client_events = want_client_events;
+                }
+            }
+        }
         int n;
         struct  epoll_event evs[100];
         uint32_t timeout = -1;
@@ -234,21 +259,47 @@ int main(int argc, char *argv[]) {
         for(int i = 0; i< n; i++){
             int fd = evs[i].data.fd;
             if(fd == pty_master) {
-                if(evs[i].events & (EPOLLHUP | EPOLLERR | EPOLLRDHUP)){
+                int pty_hup = (evs[i].events & (EPOLLHUP | EPOLLERR | EPOLLRDHUP)) != 0;
+                if(evs[i].events & EPOLLIN) {
+                    int max_reads = pty_hup ? -1 : 16;
+                    while (max_reads != 0) {
+                        int rc = server_send_pty_data(pty_master, &client_fd);
+                        if (rc < 0) {
+                            goto ret;
+                        }
+                        if (rc == 0) {
+                            break;
+                        }
+                        if (max_reads > 0) {
+                            max_reads--;
+                        }
+                    }
+                }
+                if(evs[i].events & EPOLLOUT) {
+                    if(server_flush_pty(pty_master) < 0){
+                        goto ret;
+                    }
+                }
+                if(pty_hup){
                     goto ret;
                 }
-                if(server_send_pty_data(pty_master, client_fd) < 0){
-                    goto ret;
+            } else if(fd == client_fd){
+                int client_hup = (evs[i].events & (EPOLLHUP | EPOLLERR | EPOLLRDHUP)) != 0;
+                if (evs[i].events & EPOLLIN) {
+                    int rc = server_handle_client(fd, pty_master);
+                    if (rc == -1) {
+                        close(client_fd);
+                        client_fd = -1;
+                        continue;
+                    }
+                    if (rc < -1) {
+                        goto ret;
+                    }
                 }
-            }
-            if(fd == client_fd){
-                if(evs[i].events & (EPOLLHUP | EPOLLERR | EPOLLRDHUP)){
+                if (client_hup) {
                     close(client_fd);
                     client_fd = -1;
                     continue;
-                }
-                if(server_handle_client(fd, pty_master) < 0) {
-                    goto ret;
                 }
             }else if(fd == sfd){
                 char buff[MAX_MSG_SIZE];
@@ -269,7 +320,7 @@ int main(int argc, char *argv[]) {
                     if(client_fd >= 0) {
                         msg->type = MSG_TYPE_EXIT;
                         msg->len = sizeof(struct signalfd_siginfo);
-                        write(client_fd, buff, sizeof(struct message) + sizeof(struct signalfd_siginfo));
+                        send(client_fd, buff, sizeof(struct message) + sizeof(struct signalfd_siginfo), MSG_NOSIGNAL);
                     }
                     goto ret;
                 }
@@ -288,14 +339,18 @@ int main(int argc, char *argv[]) {
                     struct message msg;
                     msg.type = MSG_TYPE_ERROR;
                     msg.len = 0;
-                    write(nfd, &msg, sizeof(msg));
+                    send(nfd, &msg, sizeof(msg), MSG_NOSIGNAL);
                     close(nfd);
                     continue;
                 }
-                server_send_history(nfd);
+                if (server_send_history(nfd) < 0) {
+                    close(nfd);
+                    continue;
+                }
                 client_fd = nfd;
+                client_events = EPOLLRDHUP | (server_pty_queue_full() ? 0 : EPOLLIN);
                 ev.data.fd = nfd;
-                ev.events = EPOLLIN;
+                ev.events = client_events;
                 if(epoll_ctl(efd, EPOLL_CTL_ADD, client_fd, &ev)){
                     perror("epoll add client");
                     close(client_fd);
@@ -306,6 +361,9 @@ int main(int argc, char *argv[]) {
         }
     }
 ret:
+    if (client_fd >= 0) {
+        close(client_fd);
+    }
     close(pty_master);
     close(pty_slave);
     close(sfd);

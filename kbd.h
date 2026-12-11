@@ -4,6 +4,15 @@
 
 #define KBD_STACK_MAX 8
 
+#define DEC_MODE_BRACKETED_PASTE (1u << 0) // ?2004
+#define DEC_MODE_FOCUS_EVENTS    (1u << 1) // ?1004
+#define DEC_MODE_MOUSE_X10       (1u << 2) // ?1000
+#define DEC_MODE_MOUSE_BTN       (1u << 3) // ?1002
+#define DEC_MODE_MOUSE_ANY       (1u << 4) // ?1003
+#define DEC_MODE_MOUSE_SGR       (1u << 5) // ?1006
+#define DEC_MODE_CURSOR_HIDDEN   (1u << 6) // ?25l
+#define DEC_MODE_MOUSE_MASK      (DEC_MODE_MOUSE_X10 | DEC_MODE_MOUSE_BTN | DEC_MODE_MOUSE_ANY)
+
 struct kitty_stack {
     int base_flags;
     int stack[KBD_STACK_MAX];
@@ -19,6 +28,8 @@ struct kbd_state {
     struct kitty_stack main_kitty;
     struct kitty_stack alt_kitty;
     int modify_other_keys;
+    unsigned int dec_modes;
+    unsigned int dec_modes_ever;
 };
 
 void kbd_state_init(struct kbd_state* st);
@@ -36,9 +47,10 @@ void kbd_state_handle_esc(struct kbd_state* st, char ch);
 int kbd_scan_detach(const struct kbd_state* st, const char* data, size_t len,
                     char* forward_buf, size_t* forward_len);
 
-// Format escape sequences to restore keyboard protocol state on re-attach.
+// Format escape sequences to restore keyboard protocol and DEC private mode state on re-attach.
 size_t kbd_format_restore_kitty(const struct kbd_state* st, int alt_screen, char* buf, size_t buf_size);
 size_t kbd_format_restore_mok(const struct kbd_state* st, char* buf, size_t buf_size);
+size_t kbd_format_restore_dec_modes(const struct kbd_state* st, char* buf, size_t buf_size);
 
 // Format escape sequences to cleanly reset terminal state on detach (is_detach=1) or child exit (is_detach=0).
 size_t kbd_format_reset(const struct kbd_state* st, int is_detach, char* buf, size_t buf_size);

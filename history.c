@@ -96,7 +96,6 @@ struct cbuffer main_buffer;
 struct cbuffer alter_buffer;
 static struct kbd_state server_kbd;
 
-int alter_screen = 0;
 static char alt_enter_seq[16] = "\033[?1049h";
 static size_t alt_enter_seq_len = 8;
 
@@ -115,14 +114,13 @@ char csi_buffer[64];
 size_t csi_len = 0;
 
 static struct cbuffer* cur_history_buf(void) {
-    return alter_screen ? &alter_buffer : &main_buffer;
+    return server_kbd.in_alt_screen ? &alter_buffer : &main_buffer;
 }
 
 void init_history(void) {
     cbuffer_init(&main_buffer, 1024 * 1024);
     cbuffer_init(&alter_buffer, 1024 * 1024);
     kbd_state_init(&server_kbd);
-    alter_screen = 0;
     mode = MODE_NORMAL;
     csi_len = 0;
     memcpy(alt_enter_seq, "\033[?1049h", 8);
@@ -168,7 +166,6 @@ void add_history(const char* data, size_t len) {
             } else {
                 kbd_state_handle_esc(&server_kbd, data[i]);
                 if (ch == 'c') {
-                    alter_screen = 0;
                     alter_buffer.len = 0;
                     alter_buffer.start = 0;
                 }
@@ -188,21 +185,25 @@ void add_history(const char* data, size_t len) {
             csi_buffer[csi_len++] = data[i];
             if (ch >= 0x40 && ch <= 0x7e) {
                 mode = MODE_NORMAL;
+                int was_alt = server_kbd.in_alt_screen;
                 int kbd_ret = kbd_state_handle_csi(&server_kbd, csi_buffer, csi_len);
                 if (kbd_ret != 0) {
                     // Keyboard protocol set/query tracked in server_kbd; omit from history
                     csi_len = 0;
-                } else if (is_alt_enter(csi_buffer, csi_len)) {
-                    if (!alter_screen) {
+                } else if (!was_alt && server_kbd.in_alt_screen) {
+                    if (is_alt_enter(csi_buffer, csi_len)) {
                         memcpy(alt_enter_seq, csi_buffer, csi_len);
                         alt_enter_seq_len = csi_len;
+                    } else {
+                        memcpy(alt_enter_seq, "\033[?1049h", 8);
+                        alt_enter_seq_len = 8;
                     }
-                    alter_screen = 1;
                     csi_len = 0;
-                } else if (is_alt_leave(csi_buffer, csi_len)) {
-                    alter_screen = 0;
+                } else if (was_alt && !server_kbd.in_alt_screen) {
                     alter_buffer.len = 0;
                     alter_buffer.start = 0;
+                    csi_len = 0;
+                } else if (is_alt_enter(csi_buffer, csi_len) || is_alt_leave(csi_buffer, csi_len)) {
                     csi_len = 0;
                 } else if (ch == 'c' ||
                            (ch == 'q' && csi_len >= 4 && memcmp(csi_buffer, "\033[>", 3) == 0) ||
@@ -296,7 +297,7 @@ size_t history_replay(history_emit_fn emit, void* ctx) {
     size_t n = kbd_format_restore_kitty(&server_kbd, 0, kbd_buf, sizeof(kbd_buf));
     if (n > 0) emit(kbd_buf, n, ctx);
 
-    if (alter_screen) {
+    if (server_kbd.in_alt_screen) {
         emit(alt_enter_seq, alt_enter_seq_len, ctx);
         replay_cbuffer(&alter_buffer, emit, ctx);
         total += alter_buffer.len;
@@ -305,6 +306,9 @@ size_t history_replay(history_emit_fn emit, void* ctx) {
     }
 
     n = kbd_format_restore_mok(&server_kbd, kbd_buf, sizeof(kbd_buf));
+    if (n > 0) emit(kbd_buf, n, ctx);
+
+    n = kbd_format_restore_dec_modes(&server_kbd, kbd_buf, sizeof(kbd_buf));
     if (n > 0) emit(kbd_buf, n, ctx);
 
     return total;

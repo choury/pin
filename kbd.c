@@ -42,6 +42,48 @@ void kbd_state_handle_esc(struct kbd_state* st, char ch) {
         memset(&st->main_kitty, 0, sizeof(st->main_kitty));
         memset(&st->alt_kitty, 0, sizeof(st->alt_kitty));
         st->modify_other_keys = 0;
+        st->dec_modes = 0;
+    }
+}
+
+static const struct {
+    unsigned int bit;
+    int code;
+    int inverted;
+} dec_modes[] = {
+    { DEC_MODE_BRACKETED_PASTE, 2004, 0 },
+    { DEC_MODE_FOCUS_EVENTS,    1004, 0 },
+    { DEC_MODE_MOUSE_X10,       1000, 0 },
+    { DEC_MODE_MOUSE_BTN,       1002, 0 },
+    { DEC_MODE_MOUSE_ANY,       1003, 0 },
+    { DEC_MODE_MOUSE_SGR,       1006, 0 },
+    { DEC_MODE_CURSOR_HIDDEN,     25, 1 },
+};
+
+static void apply_dec_mode(struct kbd_state* st, int param, int set) {
+    if (param == 1049 || param == 1047 || param == 47) {
+        if (set) {
+            st->in_alt_screen = 1;
+        } else {
+            st->in_alt_screen = 0;
+            memset(&st->alt_kitty, 0, sizeof(st->alt_kitty));
+        }
+        return;
+    }
+    for (size_t i = 0; i < sizeof(dec_modes) / sizeof(dec_modes[0]); i++) {
+        if (dec_modes[i].code != param) continue;
+        unsigned int bit = dec_modes[i].bit;
+        int on = dec_modes[i].inverted ? !set : set;
+        st->dec_modes_ever |= bit;
+        if (bit & DEC_MODE_MOUSE_MASK) {
+            st->dec_modes &= ~DEC_MODE_MOUSE_MASK;
+            if (on) st->dec_modes |= bit;
+        } else if (on) {
+            st->dec_modes |= bit;
+        } else {
+            st->dec_modes &= ~bit;
+        }
+        return;
     }
 }
 
@@ -53,16 +95,23 @@ int kbd_state_handle_csi(struct kbd_state* st, const char* csi, size_t len) {
     const char* body = csi + 2;
     const char* end = csi + len - 1;
 
-    // Alt-screen transitions (Kitty keeps separate stacks for main/alt screens)
-    if ((len == 8 && (memcmp(csi, "\033[?1049h", 8) == 0 || memcmp(csi, "\033[?1047h", 8) == 0)) ||
-        (len == 6 && memcmp(csi, "\033[?47h", 6) == 0)) {
-        st->in_alt_screen = 1;
-        return 0;
-    }
-    if ((len == 8 && (memcmp(csi, "\033[?1049l", 8) == 0 || memcmp(csi, "\033[?1047l", 8) == 0)) ||
-        (len == 6 && memcmp(csi, "\033[?47l", 6) == 0)) {
-        st->in_alt_screen = 0;
-        memset(&st->alt_kitty, 0, sizeof(st->alt_kitty));
+    // DEC private modes (DECSET/DECRST): CSI ? p1 [;p2...] h|l
+    if ((final == 'h' || final == 'l') && body < end && *body == '?') {
+        for (const char* q = body + 1; q < end; q++) {
+            if ((*q < '0' || *q > '9') && *q != ';') {
+                return 0;
+            }
+        }
+        int set = (final == 'h');
+        for (const char* p = body + 1; p < end; ) {
+            if (*p == ';') {
+                p++;
+                continue;
+            }
+            int param = 0;
+            parse_uint(p, end, &param, &p);
+            apply_dec_mode(st, param, set);
+        }
         return 0;
     }
 
@@ -293,6 +342,22 @@ size_t kbd_format_restore_mok(const struct kbd_state* st, char* buf, size_t buf_
     return st->modify_other_keys > 0 ? append_seq(buf, buf_size, 0, "\033[>4;%dm", st->modify_other_keys) : 0;
 }
 
+size_t kbd_format_restore_dec_modes(const struct kbd_state* st, char* buf, size_t buf_size) {
+    size_t pos = 0;
+    // Emit all disables ('l') before enables ('h') so mutually exclusive modes
+    // (e.g. mouse 1000/1002/1003) cannot cancel an active mode just enabled.
+    for (int pass = 0; pass < 2; pass++) {
+        for (size_t i = 0; i < sizeof(dec_modes) / sizeof(dec_modes[0]); i++) {
+            if (!(st->dec_modes_ever & dec_modes[i].bit)) continue;
+            int on = (st->dec_modes & dec_modes[i].bit) != 0;
+            int emit_h = dec_modes[i].inverted ? !on : on;
+            if (emit_h != pass) continue;
+            pos = append_seq(buf, buf_size, pos, emit_h ? "\033[?%dh" : "\033[?%dl", dec_modes[i].code);
+        }
+    }
+    return pos;
+}
+
 static size_t append_kitty_reset(const struct kitty_stack* ks, char* buf, size_t size, size_t pos) {
     if (ks->depth > 0) pos = append_seq(buf, size, pos, "\033[<%du", ks->depth);
     if (ks->base_flags > 0) pos = append_lit(buf, size, pos, "\033[=0u");
@@ -308,9 +373,16 @@ size_t kbd_format_reset(const struct kbd_state* st, int is_detach, char* buf, si
         pos = append_kitty_reset(&st->alt_kitty, buf, buf_size, pos);
     }
     if (is_detach) {
-        pos = append_lit(buf, buf_size, pos, "\033[?1004l\033[?2004l\033[?1047l\033[?1003l\033[?25h\033[0J");
-    } else if (st->in_alt_screen && (has_alt || has_main)) {
-        pos = append_lit(buf, buf_size, pos, "\033[?1047l");
+        pos = append_lit(buf, buf_size, pos, "\033[?1004l\033[?2004l\033[?1047l\033[?1000l\033[?1002l\033[?1003l\033[?1006l\033[?25h\033[0J");
+    } else {
+        if (st->in_alt_screen && (has_alt || has_main)) {
+            pos = append_lit(buf, buf_size, pos, "\033[?1047l");
+        }
+        for (size_t i = 0; i < sizeof(dec_modes) / sizeof(dec_modes[0]); i++) {
+            if (st->dec_modes & dec_modes[i].bit) {
+                pos = append_seq(buf, buf_size, pos, dec_modes[i].inverted ? "\033[?%dh" : "\033[?%dl", dec_modes[i].code);
+            }
+        }
     }
     pos = append_kitty_reset(&st->main_kitty, buf, buf_size, pos);
     if (st->modify_other_keys > 0) {

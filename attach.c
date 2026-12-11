@@ -73,6 +73,20 @@ static int set_console(const struct termios* org_ops){
 
 
 
+static void write_all(int fd, const char* data, size_t len) {
+    size_t off = 0;
+    while (off < len) {
+        ssize_t w = write(fd, data + off, len - off);
+        if (w > 0) {
+            off += (size_t)w;
+        } else if (w < 0 && errno == EINTR) {
+            continue;
+        } else {
+            break;
+        }
+    }
+}
+
 static void emit_kbd_reset(const struct kbd_state* kbd, int is_detach) {
     char reset[256];
     size_t len = kbd_format_reset(kbd, is_detach, reset, sizeof(reset));
@@ -234,10 +248,10 @@ int attach(const char* path) {
                 if (msg->type == MSG_TYPE_DATA) {
                     if (msg->len > 0 && sizeof(struct message) + (size_t)msg->len <= (size_t)n) {
                         kbd_state_feed(&kbd, msg->data, (size_t)msg->len);
-                        write(STDOUT_FILENO, msg->data, msg->len);
+                        write_all(STDOUT_FILENO, msg->data, (size_t)msg->len);
                         //save to logfile for debug
                         if(logfd > 0){
-                            write(logfd, msg->data, msg->len);
+                            write_all(logfd, msg->data, (size_t)msg->len);
                         }
                     }
                 }
